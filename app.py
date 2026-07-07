@@ -11,11 +11,27 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda
 from langchain_community.tools.tavily_search import TavilySearchResults
 
-from rag_pipeline import indexar_pdf, get_context
+from rag_pipeline import indexar_pdf, get_context, CURSOS
 
 # ==================== CONFIG ====================
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
-PRECIO_REVOLTERS = 490
+
+# Precio por curso (ajustar el de Productividad cuando esté definido)
+PRECIOS_REVOLTERS = {
+    "Marketing": 490,
+    "Productividad": 250,
+}
+
+# Templates de búsqueda
+QUERY_TEMPLATES = [
+    "Compara programas que enseñen los fundamentos del prompting y productividad con Inteligencia Artificial",
+    "Compara programas que enseñen generación de contenido con Inteligencia Artificial",
+    "Compara programas que enseñen Inteligencia Artificial para el analisis y predicción",
+    "Compara programas que enseñen SEO y SEM impulsados por Inteligencia Artificial",
+    "Compara programas que enseñen automatización con Inteligencia Artificial",
+    "Compara programas que enseñen Inteligencia Artificial para Branding y redes sociales",
+    "Compara programas que enseñen Inteligencia Artificial en planificación y gestión de proyectos",
+]
 
 # ==================== INIT (cached) ====================
 @st.cache_resource
@@ -24,7 +40,8 @@ def get_client():
 
 @st.cache_resource
 def init_index():
-    indexar_pdf()
+    for c in CURSOS:
+        indexar_pdf(c["pdf"], c["curso"])
     return True
 
 client = get_client()
@@ -43,7 +60,7 @@ def call_claude(prompt_value):
 
     kwargs = {
         "model": CLAUDE_MODEL,
-        "max_tokens": 512,
+        "max_tokens": 1024,
         "temperature": 0.2,
         "messages": messages,
     }
@@ -63,7 +80,7 @@ def buscar_competidores(inputs):
 
 # ==================== PROMPTS ====================
 extractor_prompt = ChatPromptTemplate.from_template(
-    "De estos resultados de búsqueda web sobre cursos en {pais}, extrae hasta 5 programas formativos comparables a un bootcamp de precio máximo de 1000€.\n"
+    "De estos resultados de búsqueda web sobre cursos en {pais}, extrae 3 programas formativos comparables a un bootcamp de precio máximo de 1000 dólares.\n"
     "Solo incluye programas completos: bootcamps, diplomas, certificaciones profesionales o programas integrales que cubran múltiples temas.\n"
     "Excluye másters y programas de grado universitario ya que el precio suele ser más alto. Precios por encima del máximo, ignoralos.\n"
     "Excluye cursos individuales de Udemy, Domestika, YouTube u otras plataformas que solo cubran un tema puntual.\n"
@@ -74,17 +91,18 @@ extractor_prompt = ChatPromptTemplate.from_template(
     "Resultados de búsqueda:\n{resultados}"
 )
 
-pricing_prompt = ChatPromptTemplate.from_template(
-    "Eres un analista de pricing para Revolters, un programa internacional de marketing con IA.\n\n"
-    "Precio actual de Revolters: {precio_revolters}€\n\n"
-    "Lo que Revolters cubre sobre '{query}' (según su programa):\n{contexto_revolters}\n\n"
+analisis_prompt = ChatPromptTemplate.from_template(
+    "Eres un analista de competitividad para Revolters, específicamente para su programa internacional de {curso} con IA.\n\n"
+    "Precio actual del programa: {precio_revolters}$\n\n"
+    "Lo que el programa de {curso} de Revolters cubre sobre '{query}' (según su temario):\n{contexto_revolters}\n\n"
     "Programas competidores encontrados en {pais}:\n{competidores}\n\n"
     "Basándote en estos datos responde:\n"
-    "1. ¿Está Revolters bien posicionado en precio frente a estos competidores?\n"
-    "2. ¿Los competidores en {pais} están teniendo ofertas, promociones o cambios de precio actualmente que tengamos que tener en cuenta para aplicar una promoción o plan de precio nosotros?"
+    "1. ¿Está Revolters bien posicionado en precio frente a estos competidores? Dame un analisis muy breve y resumido.\n"
+    "2. ¿Qué ofrecen estos competidores en {pais} en terminos de contenido, herramientas a aprender, formato de clases, duración, certificación, número de docentes, etc.?\n"
 )
 
 # ==================== CHAINS ====================
+# Extractor: busca competidores en la web y los estructura
 extractor_chain = (
     {
         "resultados": RunnableLambda(buscar_competidores),
@@ -94,38 +112,43 @@ extractor_chain = (
     | RunnableLambda(call_claude)
 )
 
-pricing_chain = (
+# Análisis: recibe los competidores YA calculados (evita re-ejecutar
+# la búsqueda de Tavily y la llamada a Claude del extractor)
+analisis_chain = (
     {
-        "contexto_revolters": RunnableLambda(lambda inputs: get_context(inputs["query"])),
-        "competidores": extractor_chain,
+        "contexto_revolters": RunnableLambda(
+            lambda inputs: get_context(inputs["query"], curso=inputs["curso"])
+        ),
+        "competidores": RunnableLambda(lambda inputs: inputs["competidores"]),
         "query": RunnableLambda(lambda inputs: inputs["query"]),
         "pais": RunnableLambda(lambda inputs: inputs["pais"]),
-        "precio_revolters": RunnableLambda(lambda _: PRECIO_REVOLTERS),
+        "curso": RunnableLambda(lambda inputs: inputs["curso"]),
+        "precio_revolters": RunnableLambda(
+            lambda inputs: PRECIOS_REVOLTERS[inputs["curso"]]
+        ),
     }
-    | pricing_prompt
+    | analisis_prompt
     | RunnableLambda(call_claude)
 )
 
 # ==================== UI ====================
 st.title("Análisis de Competidores — Revolters")
 
-query = st.text_input("Búsqueda", placeholder="Ej: Quiero aprender n8n")
-pais = st.selectbox("País", ["Peru", "Chile", "España", "Costa Rica", "Mexico"])
+query = st.selectbox("Búsqueda", QUERY_TEMPLATES)
+pais = st.selectbox("País", ["Peru", "Chile", "España", "Mexico"])
+curso = st.selectbox("Curso Revolters", ["Marketing", "Productividad"])
 
 if st.button("Analizar", type="primary"):
-    if not query.strip():
-        st.warning("Por favor ingresa una búsqueda.")
-    else:
-        inputs = {"query": query.strip(), "pais": pais}
+    inputs = {"query": query, "pais": pais, "curso": curso}
 
-        with st.spinner(f"Buscando competidores para '{query}' en {pais}..."):
-            competidores = extractor_chain.invoke(inputs)
+    with st.spinner(f"Buscando competidores para '{query}' en {pais}..."):
+        competidores = extractor_chain.invoke(inputs)
 
-        st.subheader("Competidores y precios")
-        st.write(competidores)
+    st.subheader("Competidores y precios")
+    st.write(competidores)
 
-        with st.spinner("Generando análisis estratégico..."):
-            analisis = pricing_chain.invoke(inputs)
+    with st.spinner("Generando análisis estratégico..."):
+        analisis = analisis_chain.invoke({**inputs, "competidores": competidores})
 
-        st.subheader("Análisis estratégico")
-        st.write(analisis)
+    st.subheader("Análisis estratégico")
+    st.write(analisis)
